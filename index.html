@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="description" content="n-Tchisla 纯前端求解器" />
+    <link rel="icon" href="data:," />
+    <title>n-Tchisla</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="masthead">
+        <h1>n-Tchisla</h1>
+        <span class="mode-tag" id="digit-mode-tag">2-Tchisla {6, 8}</span>
+      </header>
+
+      <section class="query-panel" id="query-panel" data-mode="min">
+        <div class="query-primary">
+          <div class="target-group">
+            <label class="field-caption" for="target">目标整数 / 范围</label>
+            <div class="target-box">
+              <input
+                class="target-input"
+                id="target"
+                type="text"
+                value="100"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="100 / 2025 / 0..100 / 1,5,10..20"
+                autofocus
+              />
+              <button class="clear-button" id="clear-target" type="button" aria-label="清空目标"></button>
+            </div>
+          </div>
+
+          <div class="mode-group">
+            <span class="field-caption">位数约束</span>
+            <div class="mode-controls">
+              <div class="mode-switch" id="mode-tabs" role="tablist" aria-label="总位数模式">
+                <button
+                  class="mode-tab is-active"
+                  id="tab-min"
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  data-mode="min"
+                >
+                  <span class="tab-label-full">最少位数</span>
+                  <span class="tab-label-short">最少</span>
+                </button>
+                <button
+                  class="mode-tab"
+                  id="tab-exact"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  data-mode="exact"
+                  tabindex="-1"
+                >
+                  <span class="tab-label-full">精确位数</span>
+                  <span class="tab-label-short">精确</span>
+                </button>
+              </div>
+
+              <div class="limit-control" id="max-n-wrap">
+                <label for="max-n">≤</label>
+                <input id="max-n" class="limit-input" type="number" min="1" max="30" value="12" aria-label="位数上限" />
+              </div>
+
+              <div class="limit-control" id="exact-n-wrap" hidden>
+                <label for="exact-n">k=</label>
+                <input id="exact-n" class="limit-input" type="number" min="1" max="30" value="4" aria-label="精确总位数 k" />
+              </div>
+            </div>
+          </div>
+
+          <div class="submit-group">
+            <button class="action-button" id="solve-btn" type="button">搜索</button>
+            <button class="action-button is-stop" id="stop-btn" type="button" hidden>停止</button>
+          </div>
+        </div>
+
+        <div class="matrix-row">
+          <div class="matrix-cell cell-digits">
+            <div class="cell-head">
+              <span class="cell-label">数字集合</span>
+              <div class="digit-actions" id="digit-actions">
+                <button type="button" class="text-action" id="btn-all-single" aria-pressed="false">
+                  逐个 1–9
+                </button>
+                <span class="action-sep" aria-hidden="true">/</span>
+                <button type="button" class="text-action" id="btn-clear-digits">清空</button>
+              </div>
+            </div>
+            <div class="digit-strip" id="digit-pills">
+              <button type="button" class="digit-btn" data-digit="0" aria-pressed="false">0</button>
+              <button type="button" class="digit-btn" data-digit="1" aria-pressed="false">1</button>
+              <button type="button" class="digit-btn" data-digit="2" aria-pressed="false">2</button>
+              <button type="button" class="digit-btn" data-digit="3" aria-pressed="false">3</button>
+              <button type="button" class="digit-btn" data-digit="4" aria-pressed="false">4</button>
+              <button type="button" class="digit-btn" data-digit="5" aria-pressed="false">5</button>
+              <button type="button" class="digit-btn is-active" data-digit="6" aria-pressed="true">6</button>
+              <button type="button" class="digit-btn" data-digit="7" aria-pressed="false">7</button>
+              <button type="button" class="digit-btn is-active" data-digit="8" aria-pressed="true">8</button>
+              <button type="button" class="digit-btn" data-digit="9" aria-pressed="false">9</button>
+            </div>
+          </div>
+
+          <div class="matrix-cell cell-ops">
+            <div class="cell-head">
+              <span class="cell-label">运算符号</span>
+              <span class="cell-note">+ − × ÷ 常开</span>
+            </div>
+            <div class="ops-grid">
+              <label class="op-toggle is-checked">
+                <input type="checkbox" id="opt-pow" checked />
+                <span class="op-name">幂次</span>
+                <span class="op-sym">^</span>
+              </label>
+              <label class="op-toggle is-checked">
+                <input type="checkbox" id="opt-fact" checked />
+                <span class="op-name">阶乘</span>
+                <span class="op-sym">!</span>
+              </label>
+              <label class="op-toggle is-checked">
+                <input type="checkbox" id="opt-sqrt" checked />
+                <span class="op-name">平方根</span>
+                <span class="op-sym">√</span>
+              </label>
+              <label class="op-toggle is-checked">
+                <input type="checkbox" id="opt-concat" checked />
+                <span class="op-name">多位数拼接</span>
+                <span class="op-sym">ab</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <details class="adv" id="adv-details">
+          <summary>
+            <span>高级选项</span>
+            <span class="adv-indicator" aria-hidden="true"></span>
+          </summary>
+          <div class="adv-body">
+            <div class="adv-toggles">
+              <label class="op-toggle is-checked">
+                <input type="checkbox" id="opt-frac-exp" checked />
+                <span class="op-name">有理数指数</span>
+              </label>
+              <label class="op-toggle">
+                <input type="checkbox" id="opt-unary-minus" />
+                <span class="op-name">一元负号</span>
+              </label>
+              <label class="op-toggle">
+                <input type="checkbox" id="opt-ascii" />
+                <span class="op-name">ASCII sqrt()</span>
+              </label>
+            </div>
+
+            <div class="adv-params">
+              <div class="param-field">
+                <label for="opt-max-val">max_val</label>
+                <input id="opt-max-val" type="number" value="10000000" min="1000" max="10000000000" />
+              </div>
+              <div class="param-field">
+                <label for="opt-max-den">max_den</label>
+                <input id="opt-max-den" type="number" value="5040" min="10" max="100000" />
+              </div>
+              <div class="param-field">
+                <label for="opt-max-fact">max_fact</label>
+                <input id="opt-max-fact" type="number" value="10" min="3" max="15" />
+              </div>
+              <div class="param-field">
+                <label for="opt-dp-level">dp_level</label>
+                <input id="opt-dp-level" type="number" value="4" min="1" max="6" />
+              </div>
+              <div class="param-field">
+                <label for="opt-timeout">单条超时(秒)</label>
+                <input id="opt-timeout" type="number" value="10" min="0" max="300" step="1" />
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section class="result-surface" id="result-surface" aria-live="polite">
+        <div class="empty-stage" id="empty-stage" aria-hidden="true">
+          <div class="empty-glyph">
+            <span class="empty-rule"></span>
+            <span class="empty-eq">f(D) = n</span>
+            <span class="empty-rule"></span>
+          </div>
+        </div>
+
+        <div class="error-box" id="error-box" role="alert" hidden></div>
+
+        <div class="result-content" id="result-content" hidden>
+          <div class="summary-bar" id="summary-bar">
+            <div class="summary-stats" id="summary-stats"></div>
+            <div class="filter-tabs" id="filter-btns" hidden></div>
+          </div>
+          <div class="progress-track" id="progress-track" hidden>
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+          <div class="result-table-wrap" id="result-table-wrap"></div>
+        </div>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
