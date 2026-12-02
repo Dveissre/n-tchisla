@@ -878,6 +878,146 @@
       }
       throw new Error("Unknown node kind: " + k);
     }
+
+    canonicalKey() {
+      return canonicalKey(this);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Algebraic canonical key for equivalence deduplication
+  // ------------------------------------------------------------------
+
+  function isEvenIntExpr(node) {
+    if (node.kind === "C") {
+      if (typeof node.value === "number") return node.value % 2 === 0;
+      return node.value % 2n === 0n;
+    }
+    if (node.kind === "!" && node.left.kind === "C") {
+      return node.left.value >= 2;
+    }
+    return false;
+  }
+
+  function collectAdditive(node, sign, pos, neg) {
+    const k = node.kind;
+    if (k === "+") {
+      collectAdditive(node.left, sign, pos, neg);
+      collectAdditive(node.right, sign, pos, neg);
+      return;
+    }
+    if (k === "-") {
+      collectAdditive(node.left, sign, pos, neg);
+      collectAdditive(node.right, -sign, pos, neg);
+      return;
+    }
+    if (k === "NEG") {
+      collectAdditive(node.left, -sign, pos, neg);
+      return;
+    }
+    const term = signedCanon(node);
+    const effSign = sign * term.sign;
+    if (effSign > 0) pos.push(term.body);
+    else neg.push(term.body);
+  }
+
+  function collectMultiplicative(node, isDiv, mul, div, state) {
+    const k = node.kind;
+    if (k === "*") {
+      collectMultiplicative(node.left, isDiv, mul, div, state);
+      collectMultiplicative(node.right, isDiv, mul, div, state);
+      return;
+    }
+    if (k === "/") {
+      collectMultiplicative(node.left, isDiv, mul, div, state);
+      collectMultiplicative(node.right, !isDiv, mul, div, state);
+      return;
+    }
+    if (k === "NEG") {
+      state.sign = -state.sign;
+      collectMultiplicative(node.left, isDiv, mul, div, state);
+      return;
+    }
+    const factor = signedCanon(node);
+    if (factor.sign < 0) state.sign = -state.sign;
+    if (isDiv) div.push(factor.body);
+    else mul.push(factor.body);
+  }
+
+  function signedCanon(node) {
+    const k = node.kind;
+    if (k === "C") {
+      return { sign: 1, body: "C(" + node.value + ")" };
+    }
+    if (k === "NEG") {
+      const inner = signedCanon(node.left);
+      return { sign: -inner.sign, body: inner.body };
+    }
+    if (k === "!") {
+      return { sign: 1, body: "F(" + exprCanonString(node.left) + ")" };
+    }
+    if (k === "S") {
+      return { sign: 1, body: "S(" + exprCanonString(node.left) + ")" };
+    }
+    if (k === "+" || k === "-") {
+      const pos = [];
+      const neg = [];
+      collectAdditive(node, 1, pos, neg);
+      pos.sort();
+      neg.sort();
+      if (neg.length === 0) {
+        if (pos.length === 1) return { sign: 1, body: pos[0] };
+        return { sign: 1, body: "A([" + pos.join(",") + "],[])" };
+      }
+      if (pos.length === 0) {
+        if (neg.length === 1) return { sign: -1, body: neg[0] };
+        return { sign: -1, body: "A([" + neg.join(",") + "],[])" };
+      }
+      const pStr = pos.join(",");
+      const nStr = neg.join(",");
+      const posGeNeg =
+        pos.length > neg.length || (pos.length === neg.length && pStr >= nStr);
+      if (posGeNeg) {
+        return { sign: 1, body: "A([" + pStr + "],[" + nStr + "])" };
+      }
+      return { sign: -1, body: "A([" + nStr + "],[" + pStr + "])" };
+    }
+    if (k === "*" || k === "/") {
+      const mul = [];
+      const div = [];
+      const state = { sign: 1 };
+      collectMultiplicative(node, false, mul, div, state);
+      mul.sort();
+      div.sort();
+      if (div.length === 0 && mul.length === 1) {
+        return { sign: state.sign, body: mul[0] };
+      }
+      return {
+        sign: state.sign,
+        body: "M([" + mul.join(",") + "],[" + div.join(",") + "])",
+      };
+    }
+    if (k === "^") {
+      const base = signedCanon(node.left);
+      const expStr = exprCanonString(node.right);
+      let baseStr;
+      if (base.sign < 0 && !isEvenIntExpr(node.right)) {
+        baseStr = "-" + base.body;
+      } else {
+        baseStr = base.body;
+      }
+      return { sign: 1, body: "P(" + baseStr + "," + expStr + ")" };
+    }
+    throw new Error("Unknown node kind: " + k);
+  }
+
+  function exprCanonString(node) {
+    const sc = signedCanon(node);
+    return sc.sign < 0 ? "-" + sc.body : sc.body;
+  }
+
+  function canonicalKey(expr) {
+    return exprCanonString(expr);
   }
 
   // ------------------------------------------------------------------
@@ -2869,10 +3009,1192 @@
     }
   }
 
+  // ------------------------------------------------------------------
+  // AllSolutionsSolver: hypergraph DP + multi-solution MITM with
+  // algebraic equivalence deduplication (canonicalKey)
+  // ------------------------------------------------------------------
+
+  function sameHyperedge(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  class AllSolutionsSolver extends TchislaSolver {
+    constructor(config) {
+      super(config);
+      this._hasSubInt = [new Set()];
+      this._reconCache = new Map();
+      this._maxEdgesPerVal = 48;
+      this._subMaxForms = 24;
+    }
+
+    _appendEdge(map, key, node) {
+      let list = map.get(key);
+      if (list === undefined) {
+        map.set(key, [node]);
+        return true;
+      }
+      if (list.length >= this._maxEdgesPerVal) return false;
+      for (let i = 0; i < list.length; i++) {
+        if (sameHyperedge(list[i], node)) return false;
+      }
+      list.push(node);
+      return false;
+    }
+
+    _applyUnaryClosure(k, newInts, newFracNums, newFracDens) {
+      const cfg = this.cfg;
+      const allowFact = cfg.allowFact;
+      const allowSqrt = cfg.allowSqrt;
+      if (!allowFact && !allowSqrt) return;
+
+      const intsK = this.ints[k];
+      const fracsK = this.fracs[k];
+      const dedup = cfg.dedupAcrossLevels;
+      const seenIntsPrev = this._seenInts;
+      const seenFracsPrev = this._seenFracs;
+      const effMaxFact = this.effMaxFact;
+      const factTable = this.factTable;
+      const canPack = this._canPackFrac;
+      const stride = this._fracStride;
+
+      const qi = newInts.slice();
+      let idx = 0;
+      while (idx < qi.length) {
+        const v = qi[idx++];
+
+        if (allowFact && v <= effMaxFact && (v === 0 || v >= 3)) {
+          const fv = factTable[v];
+          if (!dedup || !seenIntsPrev.has(fv)) {
+            if (this._appendEdge(intsK, fv, ["!", v])) {
+              qi.push(fv);
+            }
+          }
+        }
+
+        if (allowSqrt && v >= 4) {
+          const r = isqrtNum(v);
+          if (r * r === v) {
+            if (!dedup || !seenIntsPrev.has(r)) {
+              if (this._appendEdge(intsK, r, ["S", v])) {
+                qi.push(r);
+              }
+            }
+          }
+        }
+      }
+
+      if (allowSqrt && newFracNums.length > 0) {
+        const qfn = newFracNums.slice();
+        const qfd = newFracDens.slice();
+        let fidx = 0;
+        while (fidx < qfn.length) {
+          const fn = qfn[fidx];
+          const fd = qfd[fidx];
+          fidx += 1;
+          const rn = isqrtNum(fn);
+          if (rn * rn === fn) {
+            const rd = isqrtNum(fd);
+            if (rd * rd === fd) {
+              const nkey = canPack ? rn * stride + rd : rn + "/" + rd;
+              if (!dedup || !seenFracsPrev.has(nkey)) {
+                const childRef = canPack ? -(fn * stride + fd) : fn + "/" + fd;
+                if (this._appendEdge(fracsK, nkey, ["S", childRef])) {
+                  qfn.push(rn);
+                  qfd.push(rd);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    _buildNextLevel() {
+      const k = this.builtK + 1;
+      const cfg = this.cfg;
+      const dedup = cfg.dedupAcrossLevels;
+      const maxVal = cfg.maxVal;
+      const maxDen = cfg.maxDen;
+      const allowPow = cfg.allowPow;
+      const allowFracExp = cfg.allowFracExp;
+      const allowUnaryMinus = cfg.allowUnaryMinus;
+      const allowSqrt = cfg.allowSqrt;
+      const canPack = this._canPackFrac;
+      const stride = this._fracStride;
+
+      const intsK = new Map();
+      const fracsK = new Map();
+      const hasSubK = new Set();
+      this.ints.push(intsK);
+      this.fracs.push(fracsK);
+      this._hasSubInt.push(hasSubK);
+
+      const seenIntsPrev = this._seenInts;
+      const seenFracsPrev = this._seenFracs;
+
+      const newInts = [];
+      const newFracNums = [];
+      const newFracDens = [];
+
+      const addInt = (v, node) => {
+        if (v >= 0 && v <= maxVal && (!dedup || !seenIntsPrev.has(v))) {
+          if (node[0] === "-") hasSubK.add(v);
+          if (this._appendEdge(intsK, v, node)) {
+            newInts.push(v);
+          }
+        }
+      };
+
+      const addFrac = (num, den, node) => {
+        if (num <= maxVal && den <= maxDen) {
+          const fkey = canPack ? num * stride + den : num + "/" + den;
+          if (!dedup || !seenFracsPrev.has(fkey)) {
+            if (this._appendEdge(fracsK, fkey, node)) {
+              newFracNums.push(num);
+              newFracDens.push(den);
+            }
+          }
+        }
+      };
+
+      // 1. Concatenated numbers of length k
+      const concats = this._iterConcatValues(k);
+      for (let ci = 0; ci < concats.length; ci++) {
+        const cval = concats[ci];
+        addInt(cval, ["C", cval, k]);
+      }
+
+      const maxValBits = this.maxValBits;
+      const maxDenBits = this.maxDenBits;
+      const maxBaseVal = this.maxBaseVal;
+      const maxBaseDen = this.maxBaseDen;
+
+      // 2. Combine dp[i] and dp[j] with i + j == k, i <= j
+      const halfK = Math.floor(k / 2);
+      for (let i = 1; i <= halfK; i++) {
+        const j = k - i;
+        const same = i === j;
+        const ilist = this._intKeys[i];
+        const jlist = this._intKeys[j];
+        const fnumsI = this._fracNums[i];
+        const fdensI = this._fracDens[i];
+        const frefsI = this._fracRefs[i];
+        const fnumsJ = this._fracNums[j];
+        const fdensJ = this._fracDens[j];
+        const frefsJ = this._fracRefs[j];
+        const hasSubI = this._hasSubInt[i];
+        const hasSubJ = this._hasSubInt[j];
+
+        // --- (A) int x int ---
+        if (same) {
+          const nI = ilist.length;
+          for (let idxA = 0; idxA < nI; idxA++) {
+            if ((idxA & 63) === 0) this._checkDeadline();
+            const a = ilist[idxA];
+            const aIsSub = hasSubI.has(a);
+
+            const s0 = a + a;
+            if (s0 <= maxVal) addInt(s0, ["+", i, a, i, a]);
+            addInt(0, ["-", i, a, i, a]);
+            const p0 = a * a;
+            if (p0 <= maxVal) addInt(p0, ["*", i, a, i, a]);
+            if (a > 0) {
+              addInt(1, ["/", i, a, i, a]);
+              if (allowPow) {
+                TchislaSolver._addIntIntPow(
+                  a, a, i, i, addInt, addFrac,
+                  maxValBits, maxDenBits, maxBaseVal, maxBaseDen,
+                  allowUnaryMinus, allowSqrt, aIsSub
+                );
+              }
+            }
+
+            for (let idxB = idxA + 1; idxB < nI; idxB++) {
+              const b = ilist[idxB];
+              const s = a + b;
+              if (s <= maxVal) addInt(s, ["+", i, a, i, b]);
+              if (a >= b) {
+                addInt(a - b, ["-", i, a, i, b]);
+              } else {
+                addInt(b - a, ["-", i, b, i, a]);
+              }
+              const p = a * b;
+              if (p <= maxVal) addInt(p, ["*", i, a, i, b]);
+              if (b > 0) {
+                if (a === 0) {
+                  addInt(0, ["/", i, 0, i, b]);
+                } else if (a % b === 0) {
+                  addInt(a / b, ["/", i, a, i, b]);
+                } else {
+                  const g = gcdNum(a, b);
+                  addFrac(a / g, b / g, ["/", i, a, i, b]);
+                }
+              }
+              if (a > 0) {
+                if (b === 0) {
+                  addInt(0, ["/", i, 0, i, a]);
+                } else if (b % a === 0) {
+                  addInt(b / a, ["/", i, b, i, a]);
+                } else {
+                  const g = gcdNum(b, a);
+                  addFrac(b / g, a / g, ["/", i, b, i, a]);
+                }
+              }
+              if (allowPow) {
+                const bIsSub = hasSubI.has(b);
+                TchislaSolver._addIntIntPow(
+                  a, b, i, i, addInt, addFrac,
+                  maxValBits, maxDenBits, maxBaseVal, maxBaseDen,
+                  allowUnaryMinus, allowSqrt, bIsSub
+                );
+                TchislaSolver._addIntIntPow(
+                  b, a, i, i, addInt, addFrac,
+                  maxValBits, maxDenBits, maxBaseVal, maxBaseDen,
+                  allowUnaryMinus, allowSqrt, aIsSub
+                );
+              }
+            }
+          }
+        } else {
+          const nI = ilist.length;
+          const nJ = jlist.length;
+          for (let idxA = 0; idxA < nI; idxA++) {
+            if ((idxA & 63) === 0) this._checkDeadline();
+            const a = ilist[idxA];
+            const aIsSub = hasSubI.has(a);
+            for (let idxB = 0; idxB < nJ; idxB++) {
+              const b = jlist[idxB];
+              const s = a + b;
+              if (s <= maxVal) addInt(s, ["+", i, a, j, b]);
+              if (a >= b) {
+                addInt(a - b, ["-", i, a, j, b]);
+              } else {
+                addInt(b - a, ["-", j, b, i, a]);
+              }
+              const p = a * b;
+              if (p <= maxVal) addInt(p, ["*", i, a, j, b]);
+              if (b > 0) {
+                if (a === 0) {
+                  addInt(0, ["/", i, 0, j, b]);
+                } else if (a % b === 0) {
+                  addInt(a / b, ["/", i, a, j, b]);
+                } else {
+                  const g = gcdNum(a, b);
+                  addFrac(a / g, b / g, ["/", i, a, j, b]);
+                }
+              }
+              if (a > 0) {
+                if (b === 0) {
+                  addInt(0, ["/", j, 0, i, a]);
+                } else if (b % a === 0) {
+                  addInt(b / a, ["/", j, b, i, a]);
+                } else {
+                  const g = gcdNum(b, a);
+                  addFrac(b / g, a / g, ["/", j, b, i, a]);
+                }
+              }
+              if (allowPow) {
+                const bIsSub = hasSubJ.has(b);
+                TchislaSolver._addIntIntPow(
+                  a, b, i, j, addInt, addFrac,
+                  maxValBits, maxDenBits, maxBaseVal, maxBaseDen,
+                  allowUnaryMinus, allowSqrt, bIsSub
+                );
+                TchislaSolver._addIntIntPow(
+                  b, a, j, i, addInt, addFrac,
+                  maxValBits, maxDenBits, maxBaseVal, maxBaseDen,
+                  allowUnaryMinus, allowSqrt, aIsSub
+                );
+              }
+            }
+          }
+        }
+
+        // --- (B) int x frac ---
+        const pairsIF = [[i, ilist, j, fnumsJ, fdensJ, frefsJ]];
+        if (!same) {
+          pairsIF.push([j, jlist, i, fnumsI, fdensI, frefsI]);
+        }
+        for (let pi = 0; pi < pairsIF.length; pi++) {
+          const ki = pairsIF[pi][0];
+          const kInts = pairsIF[pi][1];
+          const kf = pairsIF[pi][2];
+          const kFnums = pairsIF[pi][3];
+          const kFdens = pairsIF[pi][4];
+          const kFrefs = pairsIF[pi][5];
+          const nInts = kInts.length;
+          const nFracs = kFnums.length;
+          if (nInts === 0 || nFracs === 0) continue;
+
+          for (let ai = 0; ai < nInts; ai++) {
+            if ((ai & 63) === 0) this._checkDeadline();
+            const a = kInts[ai];
+            if (a === 0) {
+              for (let fi = 0; fi < nFracs; fi++) {
+                const fn = kFnums[fi];
+                const fd = kFdens[fi];
+                const fref = kFrefs[fi];
+                addFrac(fn, fd, ["+", ki, 0, kf, fref]);
+                addInt(0, ["*", ki, 0, kf, fref]);
+                addInt(0, ["/", ki, 0, kf, fref]);
+                if (allowPow) {
+                  addInt(1, ["^", kf, fref, ki, 0]);
+                  if (allowFracExp) addInt(0, ["^", ki, 0, kf, fref]);
+                }
+              }
+              continue;
+            }
+            for (let fi = 0; fi < nFracs; fi++) {
+              const fn = kFnums[fi];
+              const fd = kFdens[fi];
+              const fref = kFrefs[fi];
+
+              const afd = a * fd;
+              if (afd <= MAX_SAFE - fn) {
+                addFrac(afd + fn, fd, ["+", ki, a, kf, fref]);
+                if (afd >= fn) {
+                  addFrac(afd - fn, fd, ["-", ki, a, kf, fref]);
+                } else {
+                  addFrac(fn - afd, fd, ["-", kf, fref, ki, a]);
+                }
+              } else {
+                const afdB = BigInt(a) * BigInt(fd);
+                const fnB = BigInt(fn);
+                const maxValB = BigInt(maxVal);
+                const sumB = afdB + fnB;
+                if (sumB <= maxValB) addFrac(Number(sumB), fd, ["+", ki, a, kf, fref]);
+                if (afdB >= fnB) {
+                  const diffB = afdB - fnB;
+                  if (diffB <= maxValB) addFrac(Number(diffB), fd, ["-", ki, a, kf, fref]);
+                } else {
+                  const diffB = fnB - afdB;
+                  if (diffB <= maxValB) addFrac(Number(diffB), fd, ["-", kf, fref, ki, a]);
+                }
+              }
+
+              const g1 = gcdNum(a, fd);
+              if (g1 === fd) {
+                addInt((a / fd) * fn, ["*", ki, a, kf, fref]);
+              } else {
+                addFrac((a / g1) * fn, fd / g1, ["*", ki, a, kf, fref]);
+              }
+
+              const g2 = gcdNum(a, fn);
+              if (g2 === fn) {
+                addInt((a / fn) * fd, ["/", ki, a, kf, fref]);
+              } else {
+                addFrac((a / g2) * fd, fn / g2, ["/", ki, a, kf, fref]);
+              }
+
+              const g3 = gcdNum(fn, a);
+              addFrac(fn / g3, fd * (a / g3), ["/", kf, fref, ki, a]);
+
+              if (allowPow) {
+                if (a === 1) {
+                  addFrac(fn, fd, ["^", kf, fref, ki, 1]);
+                } else if (a <= maxDenBits && fd <= maxBaseDen[a] && fn <= maxBaseVal[a]) {
+                  addFrac(Math.pow(fn, a), Math.pow(fd, a), ["^", kf, fref, ki, a]);
+                }
+                if (allowUnaryMinus) {
+                  if (a === 1) {
+                    if (fn === 1) addInt(fd, ["^-", kf, fref, ki, 1]);
+                    else addFrac(fd, fn, ["^-", kf, fref, ki, 1]);
+                  } else if (a <= maxValBits && fd <= maxBaseVal[a]) {
+                    if (fn === 1) addInt(Math.pow(fd, a), ["^-", kf, fref, ki, a]);
+                    else if (a <= maxDenBits && fn <= maxBaseDen[a]) {
+                      addFrac(Math.pow(fd, a), Math.pow(fn, a), ["^-", kf, fref, ki, a]);
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (allowPow && allowFracExp) {
+            const powIdx = this._intPowers[ki];
+            if (powIdx.size > 0) {
+              for (let fi = 0; fi < nFracs; fi++) {
+                const fn = kFnums[fi];
+                const fd = kFdens[fi];
+                const fref = kFrefs[fi];
+                const roots = powIdx.get(fd);
+                if (!roots) continue;
+                if (fn <= maxValBits) {
+                  const mb = maxBaseVal[fn];
+                  for (let ri = 0; ri < roots.length; ri += 2) {
+                    const origA = roots[ri];
+                    const rootA = roots[ri + 1];
+                    if (rootA <= mb) addInt(Math.pow(rootA, fn), ["^", ki, origA, kf, fref]);
+                  }
+                }
+                if (allowUnaryMinus && fn <= maxDenBits) {
+                  const mb = maxBaseDen[fn];
+                  for (let ri = 0; ri < roots.length; ri += 2) {
+                    const origA = roots[ri];
+                    const rootA = roots[ri + 1];
+                    if (rootA <= mb) addFrac(1, Math.pow(rootA, fn), ["^-", ki, origA, kf, fref]);
+                  }
+                }
+              }
+            }
+            if (this.ints[ki].has(1)) {
+              for (let fi = 0; fi < nFracs; fi++) {
+                addInt(1, ["^", ki, 1, kf, kFrefs[fi]]);
+              }
+            }
+          }
+        }
+
+        // --- (C) frac x frac ---
+        const nfI = fnumsI.length;
+        const nfJ = fnumsJ.length;
+        if (nfI > 0 && nfJ > 0) {
+          if (same) {
+            for (let idxA = 0; idxA < nfI; idxA++) {
+              if ((idxA & 63) === 0) this._checkDeadline();
+              const an = fnumsI[idxA];
+              const ad = fdensI[idxA];
+              const faRef = frefsI[idxA];
+              const g2 = ad % 2 === 0 ? 2 : 1;
+              if (g2 === ad) addInt(an, ["+", i, faRef, i, faRef]);
+              else addFrac(an * (2 / g2), ad / g2, ["+", i, faRef, i, faRef]);
+              addInt(0, ["-", i, faRef, i, faRef]);
+              addInt(1, ["/", i, faRef, i, faRef]);
+              if (ad * ad <= maxDen && an * an <= maxVal) {
+                addFrac(an * an, ad * ad, ["*", i, faRef, i, faRef]);
+              }
+              for (let idxB = idxA + 1; idxB < nfI; idxB++) {
+                TchislaSolver._addFracFrac(
+                  an, ad, faRef,
+                  fnumsI[idxB], fdensI[idxB], frefsI[idxB],
+                  i, i, addInt, addFrac,
+                  allowPow, allowFracExp, allowUnaryMinus,
+                  maxVal, maxDen
+                );
+              }
+            }
+          } else {
+            for (let idxA = 0; idxA < nfI; idxA++) {
+              if ((idxA & 63) === 0) this._checkDeadline();
+              const an = fnumsI[idxA];
+              const ad = fdensI[idxA];
+              const faRef = frefsI[idxA];
+              for (let idxB = 0; idxB < nfJ; idxB++) {
+                TchislaSolver._addFracFrac(
+                  an, ad, faRef,
+                  fnumsJ[idxB], fdensJ[idxB], frefsJ[idxB],
+                  i, j, addInt, addFrac,
+                  allowPow, allowFracExp, allowUnaryMinus,
+                  maxVal, maxDen
+                );
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Unary closure (! and sqrt) over newly discovered values at level k
+      this._applyUnaryClosure(k, newInts, newFracNums, newFracDens);
+
+      // 4. Commit level k into cross-level seen sets (for levels > k)
+      if (dedup) {
+        for (const iv of intsK.keys()) seenIntsPrev.add(iv);
+        for (const fk of fracsK.keys()) seenFracsPrev.add(fk);
+      }
+
+      // 5. Cache key lists & perfect-power index
+      this._intKeys.push(Array.from(intsK.keys()));
+      const fNums = [];
+      const fDens = [];
+      const fRefs = [];
+      if (canPack) {
+        for (const fkey of fracsK.keys()) {
+          const fd = fkey % stride;
+          const fn = (fkey - fd) / stride;
+          fNums.push(fn);
+          fDens.push(fd);
+          fRefs.push(-fkey);
+        }
+      } else {
+        for (const fkey of fracsK.keys()) {
+          const slash = fkey.indexOf("/");
+          fNums.push(Number(fkey.slice(0, slash)));
+          fDens.push(Number(fkey.slice(slash + 1)));
+          fRefs.push(fkey);
+        }
+      }
+      this._fracNums.push(fNums);
+      this._fracDens.push(fDens);
+      this._fracRefs.push(fRefs);
+
+      this._buildPowerIndex(k);
+      this.builtK = k;
+    }
+
+    reconstruct(k, ref) {
+      let list;
+      if (typeof ref === "number") {
+        list = ref >= 0 ? this.ints[k].get(ref) : this.fracs[k].get(-ref);
+      } else if (Array.isArray(ref)) {
+        list = this.fracs[k].get(this._packFracKey(ref[0], ref[1]));
+      } else {
+        list = this.fracs[k].get(ref);
+      }
+      const node = list[0];
+      return this._reconstructSingleNode(k, node);
+    }
+
+    _reconstructSingleNode(k, node) {
+      const tag = node[0];
+      if (tag === "C") return new ExprTree("C", { value: node[1], digitCount: node[2] });
+      if (tag === "!") return new ExprTree("!", { left: this.reconstruct(k, node[1]), digitCount: k });
+      if (tag === "S") return new ExprTree("S", { left: this.reconstruct(k, node[1]), digitCount: k });
+      if (tag === "SP") {
+        let cur = new ExprTree("^", {
+          left: this.reconstruct(node[2], node[3]),
+          right: this.reconstruct(node[4], node[5]),
+          digitCount: k,
+        });
+        for (let step = 0; step < node[1]; step++) {
+          cur = new ExprTree("S", { left: cur, digitCount: k });
+        }
+        return cur;
+      }
+      const lt = this.reconstruct(node[1], node[2]);
+      const rt = this.reconstruct(node[3], node[4]);
+      if (tag === "^-") {
+        let nrt = rt.negated(this.cfg.allowUnaryMinus);
+        if (nrt === null) nrt = rt.negated(true);
+        return new ExprTree("^", { left: lt, right: nrt, digitCount: k });
+      }
+      return new ExprTree(tag, { left: lt, right: rt, digitCount: k });
+    }
+
+    _valToRef(val) {
+      if (typeof val === "number") return val;
+      return this._packFracRef(val[0], val[1]);
+    }
+
+    reconstructAll(k, ref, maxForms, visiting) {
+      const limit = maxForms || this._subMaxForms;
+      const cacheKey = k + ":" + ref;
+      const isDefaultCap = limit === this._subMaxForms;
+      if (isDefaultCap) {
+        const cached = this._reconCache.get(cacheKey);
+        if (cached !== undefined) return cached;
+      }
+
+      const active = visiting || new Set();
+      if (active.has(cacheKey)) return [];
+      active.add(cacheKey);
+
+      let nodes;
+      if (typeof ref === "number") {
+        nodes = ref >= 0 ? this.ints[k].get(ref) : this.fracs[k].get(-ref);
+      } else if (Array.isArray(ref)) {
+        nodes = this.fracs[k].get(this._packFracKey(ref[0], ref[1]));
+      } else {
+        nodes = this.fracs[k].get(ref);
+      }
+      if (!nodes || nodes.length === 0) {
+        active.delete(cacheKey);
+        return [];
+      }
+
+      const byCanon = new Map();
+      const ascii = this.cfg.asciiOps;
+
+      const addCandidate = (expr) => {
+        const canon = canonicalKey(expr);
+        const existing = byCanon.get(canon);
+        if (existing === undefined) {
+          if (byCanon.size >= limit) return false;
+          byCanon.set(canon, { expr, canon, len: expr.format(ascii).length });
+          return true;
+        }
+        const newLen = expr.format(ascii).length;
+        if (newLen < existing.len) {
+          existing.expr = expr;
+          existing.len = newLen;
+        }
+        return true;
+      };
+
+      const subCap = this._subMaxForms;
+      outer: for (let ni = 0; ni < nodes.length; ni++) {
+        this._checkDeadline();
+        const node = nodes[ni];
+        const tag = node[0];
+
+        if (tag === "C") {
+          addCandidate(new ExprTree("C", { value: node[1], digitCount: node[2] }));
+        } else if (tag === "!" || tag === "S") {
+          const children = this.reconstructAll(k, node[1], subCap, active);
+          for (let ci = 0; ci < children.length; ci++) {
+            const expr = new ExprTree(tag, { left: children[ci].expr, digitCount: k });
+            if (!addCandidate(expr) && byCanon.size >= limit) break outer;
+          }
+        } else if (tag === "SP") {
+          const r = node[1];
+          const lForms = this.reconstructAll(node[2], node[3], subCap, active);
+          const rForms = this.reconstructAll(node[4], node[5], subCap, active);
+          for (let li = 0; li < lForms.length; li++) {
+            for (let ri = 0; ri < rForms.length; ri++) {
+              let cur = new ExprTree("^", {
+                left: lForms[li].expr,
+                right: rForms[ri].expr,
+                digitCount: k,
+              });
+              for (let step = 0; step < r; step++) {
+                cur = new ExprTree("S", { left: cur, digitCount: k });
+              }
+              if (!addCandidate(cur) && byCanon.size >= limit) break outer;
+            }
+          }
+        } else {
+          const lForms = this.reconstructAll(node[1], node[2], subCap, active);
+          const rForms = this.reconstructAll(node[3], node[4], subCap, active);
+          for (let li = 0; li < lForms.length; li++) {
+            for (let ri = 0; ri < rForms.length; ri++) {
+              let expr;
+              if (tag === "^-") {
+                const nrt = rForms[ri].expr.negated(this.cfg.allowUnaryMinus);
+                if (nrt === null) continue;
+                expr = new ExprTree("^", { left: lForms[li].expr, right: nrt, digitCount: k });
+              } else {
+                expr = new ExprTree(tag, {
+                  left: lForms[li].expr,
+                  right: rForms[ri].expr,
+                  digitCount: k,
+                });
+              }
+              if (!addCandidate(expr) && byCanon.size >= limit) break outer;
+            }
+          }
+        }
+      }
+
+      active.delete(cacheKey);
+      const out = Array.from(byCanon.values());
+      if (isDefaultCap) {
+        this._reconCache.set(cacheKey, out);
+      }
+      return out;
+    }
+
+    _buildAllBinExprs(op, xIsLeft, ki, xRef, kj, yForms, uops, addFn) {
+      const xForms = this.reconstructAll(ki, xRef, this._subMaxForms);
+      const total = ki + kj;
+      for (let xi = 0; xi < xForms.length; xi++) {
+        const xt = xForms[xi].expr;
+        for (let yi = 0; yi < yForms.length; yi++) {
+          const yt = yForms[yi].expr;
+          let expr;
+          if (op === "^-") {
+            if (xIsLeft) {
+              const nyt = yt.negated(this.cfg.allowUnaryMinus);
+              if (nyt === null) continue;
+              expr = new ExprTree("^", { left: xt, right: nyt, digitCount: total });
+            } else {
+              const nxt = xt.negated(this.cfg.allowUnaryMinus);
+              if (nxt === null) continue;
+              expr = new ExprTree("^", { left: yt, right: nxt, digitCount: total });
+            }
+          } else if (xIsLeft) {
+            expr = new ExprTree(op, { left: xt, right: yt, digitCount: total });
+          } else {
+            expr = new ExprTree(op, { left: yt, right: xt, digitCount: total });
+          }
+          const wrapped = uops.length > 0 ? TchislaSolver._wrapUnary(expr, uops) : expr;
+          if (!addFn(wrapped)) return false;
+        }
+      }
+      return true;
+    }
+
+    _collectDirectIntSplit(t, i, j, intI, intsJ, fracsJ, uops, addFn) {
+      const same = i === j;
+      const maxVal = this.cfg.maxVal;
+      const maxDen = this.cfg.maxDen;
+      const canPack = this._canPackFrac;
+      const stride = this._fracStride;
+      const subCap = this._subMaxForms;
+
+      const emitIntPair = (op, xIsLeft, x, y) => {
+        const yForms = this.reconstructAll(j, y, subCap);
+        return this._buildAllBinExprs(op, xIsLeft, i, x, j, yForms, uops, addFn);
+      };
+      const emitFracPair = (op, xIsLeft, x, fkey) => {
+        const yRef = canPack ? -fkey : fkey;
+        const yForms = this.reconstructAll(j, yRef, subCap);
+        return this._buildAllBinExprs(op, xIsLeft, i, x, j, yForms, uops, addFn);
+      };
+
+      // Pass 1: pure integer (+, -, *, /)
+      for (let xi = 0; xi < intI.length; xi++) {
+        if ((xi & 63) === 0) this._checkDeadline();
+        const x = intI[xi];
+        if (t >= x) {
+          const y = t - x;
+          if ((!same || x <= y) && y <= maxVal && intsJ.has(y)) {
+            if (!emitIntPair("+", true, x, y)) return false;
+          }
+        }
+        if (x >= t) {
+          const y = x - t;
+          if (intsJ.has(y)) {
+            if (!emitIntPair("-", true, x, y)) return false;
+          }
+        }
+        if (!same && t <= maxVal) {
+          const ySum = t + x;
+          if (ySum <= maxVal && intsJ.has(ySum)) {
+            if (!emitIntPair("-", false, x, ySum)) return false;
+          }
+        }
+        if (x > 0) {
+          if (t % x === 0) {
+            const y = t / x;
+            if ((!same || x <= y) && y <= maxVal && intsJ.has(y)) {
+              if (!emitIntPair("*", true, x, y)) return false;
+            }
+          }
+          if (!same && t <= maxVal) {
+            const yMul = t * x;
+            if (yMul <= maxVal && intsJ.has(yMul)) {
+              if (!emitIntPair("/", false, x, yMul)) return false;
+            }
+          }
+          if (t > 0 && x % t === 0) {
+            const y = x / t;
+            if (intsJ.has(y)) {
+              if (!emitIntPair("/", true, x, y)) return false;
+            }
+          }
+        }
+      }
+
+      // Pass 2: fractional y for (x * y = t) and (x / y = t)
+      if (fracsJ.size > 0 && t > 0) {
+        for (let xi = 0; xi < intI.length; xi++) {
+          if ((xi & 63) === 0) this._checkDeadline();
+          const x = intI[xi];
+          if (x > 0) {
+            if (t % x !== 0) {
+              const g = gcdNum(t, x);
+              const fn = t / g;
+              const fd = x / g;
+              if (fn <= maxVal && fd <= maxDen) {
+                const fkey = canPack ? fn * stride + fd : fn + "/" + fd;
+                if (fracsJ.has(fkey)) {
+                  if (!emitFracPair("*", true, x, fkey)) return false;
+                }
+              }
+            }
+            if (x % t !== 0) {
+              const g = gcdNum(x, t);
+              const fn = x / g;
+              const fd = t / g;
+              if (fn <= maxVal && fd <= maxDen) {
+                const fkey = canPack ? fn * stride + fd : fn + "/" + fd;
+                if (fracsJ.has(fkey)) {
+                  if (!emitFracPair("/", true, x, fkey)) return false;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Pass 3: wildcards (t == 0 or t == 1) and powers (^)
+      const allowPow = this.cfg.allowPow;
+      if (t <= 1) {
+        for (let xi = 0; xi < intI.length; xi++) {
+          const x = intI[xi];
+          const wc = this._checkWildcards(t, x, i, j);
+          if (wc !== null) {
+            const wrapped = uops.length > 0 ? TchislaSolver._wrapUnary(wc, uops) : wc;
+            if (!addFn(wrapped)) return false;
+          }
+          if (allowPow && t === 1 && x >= 2 && intsJ.has(0)) {
+            if (!emitIntPair("^", true, x, 0)) return false;
+          }
+        }
+      }
+
+      if (allowPow && t > 0) {
+        const cfg = this.cfg;
+        const maxExpDen = Math.min(cfg.maxDen, 64);
+        const lt = t > 1 ? Math.log(t) : 0;
+        const tBitsMinus1 = bitLengthNum(t) - 1;
+
+        for (let xi = 0; xi < intI.length; xi++) {
+          if ((xi & 63) === 0) this._checkDeadline();
+          const x = intI[xi];
+          if (x >= 2 && t >= 2) {
+            const r = lt / Math.log(x);
+            const kInt = Math.round(r);
+            if (kInt >= 1 && Math.abs(r - kInt) < 1e-9) {
+              if (intsJ.has(kInt) && TchislaSolver._verifyPow(x, kInt, t, false)) {
+                if (!emitIntPair("^", true, x, kInt)) return false;
+              }
+            } else if (cfg.allowFracExp && fracsJ.size > 0 && r < 1e6) {
+              const fr = limitDenominator(r, maxExpDen);
+              if (fr !== null && fr[0] > 0 && fr[1] > 1) {
+                const fn = fr[0];
+                const fd = fr[1];
+                if (fn <= maxVal && fd <= maxDen) {
+                  const fkey = canPack ? fn * stride + fd : fn + "/" + fd;
+                  if (fracsJ.has(fkey) && TchislaSolver._verifyPow(x, fr, t, false)) {
+                    if (!emitFracPair("^", true, x, fkey)) return false;
+                  }
+                }
+              }
+            }
+          }
+
+          if (x === 1) {
+            if (t <= maxVal && intsJ.has(t)) {
+              if (!emitIntPair("^", false, 1, t)) return false;
+            }
+            if ((cfg.allowUnaryMinus || this._hasSubInt[i].has(1)) && t > 1 && t <= maxDen) {
+              const fkey = canPack ? stride + t : "1/" + t;
+              if (fracsJ.has(fkey)) {
+                if (!emitFracPair("^-", false, 1, fkey)) return false;
+              }
+            }
+          } else if (x >= 2 && t >= 2) {
+            if (tBitsMinus1 >= x) {
+              const rt = exactIrootNum(t, x);
+              if (rt >= 2) {
+                if (intsJ.has(rt)) {
+                  if (!emitIntPair("^", false, x, rt)) return false;
+                }
+                if ((cfg.allowUnaryMinus || this._hasSubInt[i].has(x)) && rt <= maxDen) {
+                  const fkey = canPack ? stride + rt : "1/" + rt;
+                  if (fracsJ.has(fkey)) {
+                    if (!emitFracPair("^-", false, x, fkey)) return false;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      return true;
+    }
+
+    _searchAllTarget(target, n, memo, sqDepth, maxForms, ctx) {
+      const isTop = ctx !== null;
+      if (n <= this.builtK) {
+        if (!this._hasInDp(n, target)) return [];
+        const ref = this._valToRef(target);
+        const forms = this.reconstructAll(n, ref, maxForms);
+        if (isTop) {
+          for (let fi = 0; fi < forms.length; fi++) {
+            if (!ctx.addTop(forms[fi].expr)) break;
+          }
+        }
+        return forms;
+      }
+
+      this._checkDeadline();
+
+      const memoKey = n + ":" + valKey(target);
+      if (!isTop) {
+        const cached = memo.get(memoKey);
+        if (cached !== undefined) return cached;
+      }
+
+      const byCanon = new Map();
+      const ascii = this.cfg.asciiOps;
+      let hitLimit = false;
+
+      const addLocal = (expr) => {
+        if (isTop) {
+          const keepGoing = ctx.addTop(expr);
+          if (!keepGoing) hitLimit = true;
+          return keepGoing;
+        }
+        const canon = canonicalKey(expr);
+        const existing = byCanon.get(canon);
+        if (existing === undefined) {
+          if (byCanon.size >= maxForms) {
+            hitLimit = true;
+            return false;
+          }
+          byCanon.set(canon, { expr, canon, len: expr.format(ascii).length });
+          return true;
+        }
+        const newLen = expr.format(ascii).length;
+        if (newLen < existing.len) {
+          existing.expr = expr;
+          existing.len = newLen;
+        }
+        return true;
+      };
+
+      const preimages = this._unaryInverseClosure(target, sqDepth);
+
+      // 1. Direct concatenation check
+      for (let pi = 0; pi < preimages.length && !hitLimit; pi++) {
+        const t = preimages[pi][0];
+        const uops = preimages[pi][1];
+        if (this._isValidConcat(t, n)) {
+          const expr = TchislaSolver._wrapUnary(new ExprTree("C", { value: t, digitCount: n }), uops);
+          addLocal(expr);
+        }
+      }
+
+      // 2. Binary splits (i, j) with i + j == n, i <= j
+      const splitsDirect = [];
+      const splitsRecurse = [];
+      const halfN = Math.floor(n / 2);
+      for (let i = 1; i <= halfN; i++) {
+        const j = n - i;
+        if (j <= this.builtK) splitsDirect.push([i, j]);
+        else if (i <= this.builtK) splitsRecurse.push([i, j]);
+      }
+
+      const subCap = this._subMaxForms;
+
+      // Direct splits
+      for (let si = 0; si < splitsDirect.length && !hitLimit; si++) {
+        const i = splitsDirect[si][0];
+        const j = splitsDirect[si][1];
+        const intI = this._intKeys[i];
+        const fnumsI = this._fracNums[i];
+        const fdensI = this._fracDens[i];
+        const frefsI = this._fracRefs[i];
+        const intsJ = this.ints[j];
+        const fracsJ = this.fracs[j];
+
+        for (let pi = 0; pi < preimages.length && !hitLimit; pi++) {
+          const t = preimages[pi][0];
+          const uops = preimages[pi][1];
+
+          if (typeof t === "number") {
+            if (!this._collectDirectIntSplit(t, i, j, intI, intsJ, fracsJ, uops, addLocal)) {
+              break;
+            }
+          } else {
+            for (let xi = 0; xi < intI.length && !hitLimit; xi++) {
+              if ((xi & 63) === 0) this._checkDeadline();
+              const x = intI[xi];
+              const cands = this._inverseCandidatesForX(t, x);
+              for (let ci = 0; ci < cands.length && !hitLimit; ci++) {
+                const y = cands[ci][2];
+                if (this._hasInDp(j, y)) {
+                  const yForms = this.reconstructAll(j, this._valToRef(y), subCap);
+                  this._buildAllBinExprs(cands[ci][0], cands[ci][1], i, x, j, yForms, uops, addLocal);
+                }
+              }
+            }
+          }
+
+          for (let fi = 0; fi < fnumsI.length && !hitLimit; fi++) {
+            if ((fi & 63) === 0) this._checkDeadline();
+            const x = [fnumsI[fi], fdensI[fi]];
+            const xRef = frefsI[fi];
+            const cands = this._inverseCandidatesForX(t, x);
+            for (let ci = 0; ci < cands.length && !hitLimit; ci++) {
+              const y = cands[ci][2];
+              if (this._hasInDp(j, y)) {
+                const yForms = this.reconstructAll(j, this._valToRef(y), subCap);
+                this._buildAllBinExprs(cands[ci][0], cands[ci][1], i, xRef, j, yForms, uops, addLocal);
+              }
+            }
+          }
+        }
+      }
+
+      // Recursive splits
+      splitsRecurse.sort(
+        (a, b) =>
+          (this._intKeys[a[0]].length + this._fracNums[a[0]].length) -
+          (this._intKeys[b[0]].length + this._fracNums[b[0]].length)
+      );
+      const subSqrtDepth = Math.max(1, sqDepth - 1);
+      const tMag = BigInt(isIntVal(target) ? target : target[0]);
+      const mvB = BigInt(this.cfg.maxVal);
+      const mdB = BigInt(this.cfg.maxDen);
+      const subMaxNumB = mvB * mvB > tMag * mvB ? mvB * mvB : tMag * mvB;
+      const subMaxDenB = mdB * mdB;
+
+      for (let si = 0; si < splitsRecurse.length && !hitLimit; si++) {
+        const i = splitsRecurse[si][0];
+        const j = splitsRecurse[si][1];
+        const intI = this._intKeys[i];
+        const fnumsI = this._fracNums[i];
+        const fdensI = this._fracDens[i];
+        const frefsI = this._fracRefs[i];
+
+        for (let pi = 0; pi < preimages.length && !hitLimit; pi++) {
+          const t = preimages[pi][0];
+          const uops = preimages[pi][1];
+
+          for (let xi = 0; xi < intI.length && !hitLimit; xi++) {
+            this._checkDeadline();
+            const x = intI[xi];
+            const wc = this._checkWildcards(t, x, i, j);
+            if (wc !== null) {
+              const wrapped = uops.length > 0 ? TchislaSolver._wrapUnary(wc, uops) : wc;
+              if (!addLocal(wrapped)) break;
+            }
+            const cands = this._inverseCandidatesForX(t, x);
+            for (let ci = 0; ci < cands.length && !hitLimit; ci++) {
+              const y = cands[ci][2];
+              if (isIntVal(y)) {
+                if (BigInt(y) > subMaxNumB) continue;
+              } else if (BigInt(y[0]) > subMaxNumB || BigInt(y[1]) > subMaxDenB) {
+                continue;
+              }
+              const yForms = this._searchAllTarget(y, j, memo, subSqrtDepth, subCap, null);
+              if (yForms.length > 0) {
+                this._buildAllBinExprs(cands[ci][0], cands[ci][1], i, x, j, yForms, uops, addLocal);
+              }
+            }
+          }
+
+          for (let fi = 0; fi < fnumsI.length && !hitLimit; fi++) {
+            this._checkDeadline();
+            const x = [fnumsI[fi], fdensI[fi]];
+            const xRef = frefsI[fi];
+            const cands = this._inverseCandidatesForX(t, x);
+            for (let ci = 0; ci < cands.length && !hitLimit; ci++) {
+              const y = cands[ci][2];
+              if (isIntVal(y)) {
+                if (BigInt(y) > subMaxNumB) continue;
+              } else if (BigInt(y[0]) > subMaxNumB || BigInt(y[1]) > subMaxDenB) {
+                continue;
+              }
+              const yForms = this._searchAllTarget(y, j, memo, subSqrtDepth, subCap, null);
+              if (yForms.length > 0) {
+                this._buildAllBinExprs(cands[ci][0], cands[ci][1], i, xRef, j, yForms, uops, addLocal);
+              }
+            }
+          }
+        }
+      }
+
+      if (isTop) return [];
+      const out = Array.from(byCanon.values());
+      if (!hitLimit) {
+        memo.set(memoKey, out);
+      }
+      return out;
+    }
+
+    solveAllExact(target, n, opts) {
+      const o = opts || {};
+      const verify = o.verify !== undefined ? o.verify : true;
+      const timeout = o.timeout !== undefined ? o.timeout : null;
+      const maxSolutions = o.maxSolutions !== undefined ? o.maxSolutions : (o.max_solutions !== undefined ? o.max_solutions : 200);
+      const asciiOps = o.asciiOps !== undefined ? o.asciiOps : this.cfg.asciiOps;
+      const onSolution = typeof o.onSolution === "function" ? o.onSolution : null;
+
+      if (n < 1) {
+        return { solutions: [], truncated: false, timedOut: false };
+      }
+
+      const tNorm = normInt(typeof target === "bigint" ? target : BigInt(target));
+      const prevDeadline = this._deadline;
+      if (timeout !== null && timeout > 0) {
+        const newDl = nowMs() + timeout * 1000;
+        this._deadline = prevDeadline !== null ? Math.min(prevDeadline, newDl) : newDl;
+      }
+
+      const topMap = new Map();
+      const solutions = [];
+      let truncated = false;
+      let timedOut = false;
+
+      const ctx = {
+        addTop: (expr) => {
+          if (verify) {
+            this._verifySolution(expr, tNorm, n);
+          }
+          const canon = canonicalKey(expr);
+          if (topMap.has(canon)) return true;
+          if (solutions.length >= maxSolutions) {
+            truncated = true;
+            return false;
+          }
+          const formatted = expr.format(asciiOps);
+          const entry = { expr, formatted, canon };
+          topMap.set(canon, entry);
+          solutions.push(entry);
+          if (onSolution) onSolution(entry);
+          return solutions.length < maxSolutions ? true : ((truncated = false), true);
+        },
+      };
+
+      try {
+        this._ensureDpForN(n);
+        const memo = new Map();
+        const isNonNeg = typeof tNorm === "number" ? tNorm >= 0 : tNorm >= 0n;
+
+        if (isNonNeg) {
+          this._searchAllTarget(tNorm, n, memo, 2, maxSolutions + 1, ctx);
+        } else {
+          const absT = typeof tNorm === "number" ? -tNorm : normNonNegInt(-tNorm);
+          const posForms = this._searchAllTarget(absT, n, memo, 2, maxSolutions + 1, null);
+          for (let i = 0; i < posForms.length; i++) {
+            const neg = posForms[i].expr.negated(this.cfg.allowUnaryMinus);
+            if (neg !== null && !ctx.addTop(neg)) break;
+          }
+          if (!truncated && !this.cfg.allowUnaryMinus) {
+            for (let i = 1; i < n && !truncated; i++) {
+              const j = n - i;
+              if (i <= this.builtK) {
+                const intI = this._intKeys[i];
+                for (let xi = 0; xi < intI.length && !truncated; xi++) {
+                  this._checkDeadline();
+                  const x = intI[xi];
+                  const yForms = this._searchAllTarget(intAdd(x, absT), j, memo, 2, this._subMaxForms, null);
+                  if (yForms.length > 0) {
+                    const xForms = this.reconstructAll(i, x, this._subMaxForms);
+                    for (let a = 0; a < xForms.length && !truncated; a++) {
+                      for (let b = 0; b < yForms.length && !truncated; b++) {
+                        ctx.addTop(
+                          new ExprTree("-", {
+                            left: xForms[a].expr,
+                            right: yForms[b].expr,
+                            digitCount: n,
+                          })
+                        );
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof SearchTimeout || (err && err.name === "SearchTimeout")) {
+          timedOut = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        this._deadline = prevDeadline;
+      }
+
+      return { solutions, truncated, timedOut };
+    }
+  }
+
   // LRU cache of TchislaSolver instances keyed by SolverConfig.cacheKey()
   class SolverCache {
-    constructor(maxSize) {
+    constructor(maxSize, SolverClass) {
       this._maxSize = maxSize || 36;
+      this._SolverClass = SolverClass || TchislaSolver;
       this._items = new Map();
     }
 
@@ -2885,7 +4207,7 @@
         this._items.set(key, existing);
         return existing;
       }
-      const solver = new TchislaSolver(config);
+      const solver = new this._SolverClass(config);
       this._items.set(key, solver);
       if (this._items.size > this._maxSize) {
         const oldestKey = this._items.keys().next().value;
@@ -2908,7 +4230,9 @@
     SolverConfig,
     ExprTree,
     TchislaSolver,
+    AllSolutionsSolver,
     SolverCache,
+    canonicalKey,
     exactIroot,
     exactIrootNum,
     exactIrootBig,

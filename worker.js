@@ -6,6 +6,7 @@ importScripts("./solver.js");
 const {
   SearchTimeout,
   SolverConfig,
+  AllSolutionsSolver,
   SolverCache,
   formatDigitsLabel,
   normalizeDigits,
@@ -15,11 +16,14 @@ const {
 
 const MAX_TARGETS_PER_REQUEST = 500;
 const MAX_CACHED_SOLVERS = 36;
+const MAX_CACHED_ALL_SOLVERS = 12;
 const MAX_DIGIT_COUNT = 30;
+const DEFAULT_MAX_ALL_SOLUTIONS = 200;
 const BATCH_FLUSH_COUNT = 16;
 const BATCH_FLUSH_MS = 45;
 
 const SOLVER_CACHE = new SolverCache(MAX_CACHED_SOLVERS);
+const ALL_SOLVER_CACHE = new SolverCache(MAX_CACHED_ALL_SOLVERS, AllSolutionsSolver);
 
 function formatOpsLabel(params) {
   const ops = ["+", "−", "×", "÷"];
@@ -35,6 +39,32 @@ function clampInt(raw, def, min, max) {
   const n = Number(raw);
   if (!Number.isFinite(n)) return def;
   return Math.max(min, Math.min(Math.floor(n), max));
+}
+
+function extractParams(body) {
+  return {
+    allowPow: body.allow_pow !== undefined ? Boolean(body.allow_pow) : true,
+    allowFact: body.allow_fact !== undefined ? Boolean(body.allow_fact) : true,
+    allowSqrt: body.allow_sqrt !== undefined ? Boolean(body.allow_sqrt) : true,
+    allowConcat: body.allow_concat !== undefined ? Boolean(body.allow_concat) : true,
+    allowFracExp: body.allow_frac_exp !== undefined ? Boolean(body.allow_frac_exp) : true,
+    allowUnaryMinus: body.allow_unary_minus !== undefined ? Boolean(body.allow_unary_minus) : false,
+    asciiOps: body.ascii_ops !== undefined ? Boolean(body.ascii_ops) : false,
+    maxVal: clampInt(body.max_val, 10000000, 1000, 10000000000),
+    maxDen: clampInt(body.max_den, 5040, 10, 100000),
+    maxFact: clampInt(body.max_fact, 10, 3, 15),
+    dpLevel: clampInt(body.dp_level, 4, 1, 6),
+  };
+}
+
+function parseTimeout(rawTimeout) {
+  if (rawTimeout !== null && rawTimeout !== undefined && rawTimeout !== "") {
+    const tVal = Number(rawTimeout);
+    if (Number.isFinite(tVal) && tVal > 0) {
+      return Math.min(tVal, 300);
+    }
+  }
+  return null;
 }
 
 function handleSolve(requestId, body) {
@@ -128,29 +158,8 @@ function handleSolve(requestId, body) {
     return;
   }
 
-  let timeout = null;
-  const rawTimeout = body.timeout;
-  if (rawTimeout !== null && rawTimeout !== undefined && rawTimeout !== "") {
-    const tVal = Number(rawTimeout);
-    if (Number.isFinite(tVal) && tVal > 0) {
-      timeout = Math.min(tVal, 300);
-    }
-  }
-
-  const params = {
-    allowPow: body.allow_pow !== undefined ? Boolean(body.allow_pow) : true,
-    allowFact: body.allow_fact !== undefined ? Boolean(body.allow_fact) : true,
-    allowSqrt: body.allow_sqrt !== undefined ? Boolean(body.allow_sqrt) : true,
-    allowConcat: body.allow_concat !== undefined ? Boolean(body.allow_concat) : true,
-    allowFracExp: body.allow_frac_exp !== undefined ? Boolean(body.allow_frac_exp) : true,
-    allowUnaryMinus: body.allow_unary_minus !== undefined ? Boolean(body.allow_unary_minus) : false,
-    asciiOps: body.ascii_ops !== undefined ? Boolean(body.ascii_ops) : false,
-    maxVal: clampInt(body.max_val, 10000000, 1000, 10000000000),
-    maxDen: clampInt(body.max_den, 5040, 10, 100000),
-    maxFact: clampInt(body.max_fact, 10, 3, 15),
-    dpLevel: clampInt(body.dp_level, 4, 1, 6),
-  };
-
+  const timeout = parseTimeout(body.timeout);
+  const params = extractParams(body);
   const ops = formatOpsLabel(params);
   const dedup = exactN === null;
   const tAll = performance.now();
@@ -227,6 +236,7 @@ function handleSolve(requestId, body) {
               k: exactN,
               k_label: "k=" + exactN,
               expr: expr.format(params.asciiOps),
+              dedup_across_levels: dedup,
               ms,
             };
           } else {
@@ -240,6 +250,7 @@ function handleSolve(requestId, body) {
               k: null,
               k_label: "k=" + exactN,
               expr: null,
+              dedup_across_levels: dedup,
               ms,
             };
           }
@@ -258,6 +269,7 @@ function handleSolve(requestId, body) {
               k: res.k,
               k_label: "k=" + res.k,
               expr: res.expr.format(params.asciiOps),
+              dedup_across_levels: dedup,
               ms,
             };
           } else {
@@ -271,6 +283,7 @@ function handleSolve(requestId, body) {
               k: null,
               k_label: "≤" + maxN,
               expr: null,
+              dedup_across_levels: dedup,
               ms,
             };
           }
@@ -288,6 +301,7 @@ function handleSolve(requestId, body) {
             k: null,
             k_label: "超时",
             expr: null,
+            dedup_across_levels: dedup,
             ms,
           };
         } else {
@@ -318,12 +332,116 @@ function handleSolve(requestId, body) {
   });
 }
 
+function handleSolveAll(requestId, rowId, body) {
+  let target;
+  try {
+    const parsed = parseRange(String(body.target), 1);
+    if (parsed.length !== 1) throw new Error("single target required");
+    target = parsed[0];
+  } catch (err) {
+    self.postMessage({ type: "allError", requestId, rowId, error: "无效目标值。" });
+    return;
+  }
+
+  let ds;
+  try {
+    ds = normalizeDigits(body.digits);
+  } catch (err) {
+    self.postMessage({ type: "allError", requestId, rowId, error: "无效数字集合。" });
+    return;
+  }
+
+  const k = Number(body.k);
+  if (!Number.isInteger(k) || k < 1 || k > MAX_DIGIT_COUNT) {
+    self.postMessage({ type: "allError", requestId, rowId, error: "无效位数 k。" });
+    return;
+  }
+
+  const params = extractParams(body);
+  const dedup = body.dedup_across_levels !== undefined ? Boolean(body.dedup_across_levels) : true;
+  const timeout = parseTimeout(body.timeout);
+  const maxSolutions = clampInt(body.max_solutions, DEFAULT_MAX_ALL_SOLUTIONS, 1, 1000);
+
+  const cfg = new SolverConfig({
+    digits: ds,
+    allowPow: params.allowPow,
+    allowFact: params.allowFact,
+    allowSqrt: params.allowSqrt,
+    allowConcat: params.allowConcat,
+    allowFracExp: params.allowFracExp,
+    allowUnaryMinus: params.allowUnaryMinus,
+    maxVal: params.maxVal,
+    maxDen: params.maxDen,
+    maxFact: params.maxFact,
+    maxDpLevel: params.dpLevel,
+    dedupAcrossLevels: dedup,
+    asciiOps: params.asciiOps,
+  });
+
+  const t0 = performance.now();
+  let pending = [];
+  let count = 0;
+  let lastFlush = t0;
+
+  function flush(force) {
+    if (pending.length === 0) return;
+    const now = performance.now();
+    if (force || pending.length >= BATCH_FLUSH_COUNT || now - lastFlush >= BATCH_FLUSH_MS) {
+      self.postMessage({
+        type: "allBatch",
+        requestId,
+        rowId,
+        items: pending,
+        count,
+        elapsedMs: now - t0,
+      });
+      pending = [];
+      lastFlush = now;
+    }
+  }
+
+  try {
+    const solver = ALL_SOLVER_CACHE.get(cfg);
+    const res = solver.solveAllExact(target, k, {
+      timeout,
+      maxSolutions,
+      asciiOps: params.asciiOps,
+      onSolution: (entry) => {
+        count += 1;
+        pending.push(entry.formatted);
+        flush(false);
+      },
+    });
+    flush(true);
+    self.postMessage({
+      type: "allDone",
+      requestId,
+      rowId,
+      count: res.solutions.length,
+      totalMs: performance.now() - t0,
+      truncated: res.truncated,
+      timedOut: res.timedOut,
+      maxSolutions,
+    });
+  } catch (err) {
+    self.postMessage({
+      type: "allError",
+      requestId,
+      rowId,
+      error: "搜索全部解失败：" + (err && err.message ? err.message : String(err)),
+    });
+  }
+}
+
 self.onmessage = function (event) {
   const msg = event.data;
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "solve") {
     handleSolve(msg.requestId, msg.payload);
+  } else if (msg.type === "solveAll") {
+    handleSolveAll(msg.requestId, msg.rowId, msg.payload);
   } else if (msg.type === "clearCache") {
     SOLVER_CACHE.clear();
+    ALL_SOLVER_CACHE.clear();
   }
 };

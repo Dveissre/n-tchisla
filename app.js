@@ -39,7 +39,12 @@
     running: false,
     stopped: false,
     requestId: 0,
+    allRequestId: 0,
+    activeAllRowId: null,
+    lastPayload: null,
     results: [],
+    rowById: new Map(),
+    allSolMap: new Map(),
     solvedCount: 0,
     totalCount: 0,
     totalMs: 0,
@@ -52,10 +57,21 @@
     const w = new Worker("./worker.js");
     w.onmessage = handleWorkerMessage;
     w.onerror = (event) => {
-      if (!state.running) return;
-      state.running = false;
-      syncRunButtons();
-      showError("Worker 运行异常：" + (event.message || "请检查浏览器是否通过 HTTP 服务访问本页。"));
+      const msg = "Worker 运行异常：" + (event.message || "请检查浏览器是否通过 HTTP 服务访问本页。");
+      if (state.running) {
+        state.running = false;
+        syncRunButtons();
+        showError(msg);
+      } else if (state.activeAllRowId) {
+        const entry = state.allSolMap.get(state.activeAllRowId);
+        if (entry) {
+          entry.loading = false;
+          entry.error = msg;
+          updateAllDrawer(state.activeAllRowId);
+          updateRowAllButton(state.activeAllRowId);
+        }
+        state.activeAllRowId = null;
+      }
       resetWorker();
     };
     return w;
@@ -82,6 +98,10 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function rowIdFor(r, index) {
+    return index + ":" + r.digits_label + ":" + r.target;
   }
 
   function syncClearTarget() {
@@ -143,8 +163,150 @@
     errorBox.textContent = message;
   }
 
+  function allButtonLabel(rowId) {
+    const entry = state.allSolMap.get(rowId);
+    if (!entry) return "全部解";
+    if (entry.loading) return "搜索中…";
+    if (entry.open) return "收起";
+    if (entry.done || entry.stopped) return "全部解 (" + entry.items.length + ")";
+    return "全部解";
+  }
+
+  function updateRowAllButton(rowId) {
+    const btn = resultTableWrap.querySelector(`.all-btn[data-all-row="${CSS.escape(rowId)}"]`);
+    if (!btn) return;
+    const entry = state.allSolMap.get(rowId);
+    btn.textContent = allButtonLabel(rowId);
+    btn.classList.toggle("is-open", Boolean(entry && entry.open));
+  }
+
+  function buildAllDrawerContent(rowId, entry) {
+    const row = state.rowById.get(rowId);
+    const kText = row ? "k=" + row.k : "";
+    const wrap = document.createElement("div");
+    wrap.className = "all-drawer";
+
+    const head = document.createElement("div");
+    head.className = "all-drawer-head";
+
+    const meta = document.createElement("div");
+    meta.className = "all-drawer-meta";
+
+    const status = document.createElement("span");
+    status.className = "all-drawer-status";
+    if (entry.error) {
+      status.classList.add("is-err");
+      status.textContent = entry.error;
+    } else if (entry.loading) {
+      status.textContent =
+        "正在搜索 " + kText + " 下的去重解 · 已找到 " + entry.items.length + " 个 · " + entry.totalMs.toFixed(1) + " ms";
+    } else if (entry.stopped) {
+      status.classList.add("is-warn");
+      status.textContent =
+        kText + " 已停止 · 已找到 " + entry.items.length + " 个去重解 · " + entry.totalMs.toFixed(1) + " ms";
+    } else if (entry.timedOut) {
+      status.classList.add("is-warn");
+      status.textContent =
+        kText + " 搜索超时 · 已找到 " + entry.items.length + " 个去重解 · " + entry.totalMs.toFixed(1) + " ms";
+    } else if (entry.truncated) {
+      status.textContent =
+        kText + " 已达上限 " + entry.items.length + " 个去重解 · " + entry.totalMs.toFixed(1) + " ms";
+    } else {
+      status.classList.add("is-ok");
+      status.textContent =
+        kText + " 共 " + entry.items.length + " 个去重解 · " + entry.totalMs.toFixed(1) + " ms";
+    }
+    meta.append(status);
+
+    const actions = document.createElement("div");
+    actions.className = "all-drawer-actions";
+    if (entry.loading) {
+      const stopBtnEl = document.createElement("button");
+      stopBtnEl.type = "button";
+      stopBtnEl.className = "drawer-btn is-stop";
+      stopBtnEl.dataset.stopAll = rowId;
+      stopBtnEl.textContent = "停止";
+      actions.append(stopBtnEl);
+    } else {
+      const closeBtnEl = document.createElement("button");
+      closeBtnEl.type = "button";
+      closeBtnEl.className = "drawer-btn";
+      closeBtnEl.dataset.closeAll = rowId;
+      closeBtnEl.textContent = "收起";
+      actions.append(closeBtnEl);
+    }
+
+    head.append(meta, actions);
+    wrap.append(head);
+
+    if (entry.items.length > 0) {
+      const list = document.createElement("ol");
+      list.className = "sol-list";
+      for (let i = 0; i < entry.items.length; i++) {
+        const expr = entry.items[i];
+        const li = document.createElement("li");
+        li.className = "sol-item";
+
+        const idxSpan = document.createElement("span");
+        idxSpan.className = "sol-idx";
+        idxSpan.textContent = String(i + 1);
+
+        const exprSpan = document.createElement("span");
+        exprSpan.className = "expr-cell sol-expr";
+        exprSpan.textContent = expr;
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "copy-btn";
+        copyBtn.dataset.copy = expr;
+        copyBtn.textContent = "复制";
+
+        li.append(idxSpan, exprSpan, copyBtn);
+        list.append(li);
+      }
+      wrap.append(list);
+    } else if (!entry.loading && !entry.error) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "all-empty";
+      emptyEl.textContent = "未找到其它等价去重解。";
+      wrap.append(emptyEl);
+    }
+
+    return wrap;
+  }
+
+  function createAllDrawerRow(rowId, entry) {
+    const tr = document.createElement("tr");
+    tr.className = "all-sols-row";
+    tr.dataset.allFor = rowId;
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.append(buildAllDrawerContent(rowId, entry));
+    tr.append(td);
+    return tr;
+  }
+
+  function updateAllDrawer(rowId) {
+    const entry = state.allSolMap.get(rowId);
+    const existing = resultTableWrap.querySelector(`tr.all-sols-row[data-all-for="${CSS.escape(rowId)}"]`);
+    if (!entry || !entry.open) {
+      if (existing) existing.remove();
+      return;
+    }
+    const newRow = createAllDrawerRow(rowId, entry);
+    if (existing) {
+      existing.replaceWith(newRow);
+    } else {
+      const anchor = resultTableWrap.querySelector(`tr[data-row-id="${CSS.escape(rowId)}"]`);
+      if (anchor) {
+        anchor.after(newRow);
+      }
+    }
+  }
+
   function createRowElement(r) {
     const tr = document.createElement("tr");
+    tr.dataset.rowId = r._rowId;
 
     const tdDigits = document.createElement("td");
     tdDigits.className = "col-digits";
@@ -183,18 +345,34 @@
     tdTime.className = "col-time";
     tdTime.textContent = r.ms.toFixed(1) + " ms";
 
-    const tdCopy = document.createElement("td");
-    tdCopy.className = "col-copy";
+    const tdActions = document.createElement("td");
+    tdActions.className = "col-copy";
     if (r.solved) {
+      const group = document.createElement("div");
+      group.className = "row-actions";
+
+      if (r.k !== null) {
+        const allBtn = document.createElement("button");
+        allBtn.type = "button";
+        allBtn.className = "all-btn";
+        allBtn.dataset.allRow = r._rowId;
+        allBtn.textContent = allButtonLabel(r._rowId);
+        const entry = state.allSolMap.get(r._rowId);
+        if (entry && entry.open) allBtn.classList.add("is-open");
+        group.append(allBtn);
+      }
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "copy-btn";
       btn.dataset.copy = r.expr;
       btn.textContent = "复制";
-      tdCopy.append(btn);
+      group.append(btn);
+
+      tdActions.append(group);
     }
 
-    tr.append(tdDigits, tdTarget, tdK, tdExpr, tdTime, tdCopy);
+    tr.append(tdDigits, tdTarget, tdK, tdExpr, tdTime, tdActions);
     return tr;
   }
 
@@ -281,6 +459,10 @@
     const frag = document.createDocumentFragment();
     for (const r of filtered) {
       frag.append(createRowElement(r));
+      const allEntry = state.allSolMap.get(r._rowId);
+      if (allEntry && allEntry.open) {
+        frag.append(createAllDrawerRow(r._rowId, allEntry));
+      }
     }
     tbody.replaceChildren(frag);
   }
@@ -296,9 +478,147 @@
     tbody.append(frag);
   }
 
+  function stopAllSearch() {
+    if (!state.activeAllRowId) return;
+    const rowId = state.activeAllRowId;
+    state.allRequestId += 1;
+    state.activeAllRowId = null;
+    resetWorker();
+    const entry = state.allSolMap.get(rowId);
+    if (entry) {
+      entry.loading = false;
+      entry.stopped = true;
+      updateAllDrawer(rowId);
+      updateRowAllButton(rowId);
+    }
+  }
+
+  function requestAllSolutions(rowId) {
+    if (state.running) return;
+    const row = state.rowById.get(rowId);
+    if (!row || !row.solved || row.k === null) return;
+
+    const existing = state.allSolMap.get(rowId);
+    if (existing) {
+      if (existing.loading) {
+        stopAllSearch();
+        return;
+      }
+      if (existing.done || existing.stopped) {
+        existing.open = !existing.open;
+        updateAllDrawer(rowId);
+        updateRowAllButton(rowId);
+        return;
+      }
+    }
+
+    // If another row is currently running solveAll, stop it first
+    if (state.activeAllRowId && state.activeAllRowId !== rowId) {
+      stopAllSearch();
+    }
+
+    const entry = {
+      open: true,
+      loading: true,
+      done: false,
+      stopped: false,
+      truncated: false,
+      timedOut: false,
+      error: null,
+      items: [],
+      totalMs: 0,
+    };
+    state.allSolMap.set(rowId, entry);
+    state.allRequestId += 1;
+    state.activeAllRowId = rowId;
+
+    updateAllDrawer(rowId);
+    updateRowAllButton(rowId);
+
+    const base = state.lastPayload || {};
+    const payload = {
+      digits: row.digits,
+      target: row.target,
+      k: row.k,
+      dedup_across_levels: row.dedup_across_levels !== undefined ? row.dedup_across_levels : true,
+      allow_pow: base.allow_pow !== undefined ? base.allow_pow : true,
+      allow_fact: base.allow_fact !== undefined ? base.allow_fact : true,
+      allow_sqrt: base.allow_sqrt !== undefined ? base.allow_sqrt : true,
+      allow_concat: base.allow_concat !== undefined ? base.allow_concat : true,
+      allow_frac_exp: base.allow_frac_exp !== undefined ? base.allow_frac_exp : true,
+      allow_unary_minus: base.allow_unary_minus !== undefined ? base.allow_unary_minus : false,
+      ascii_ops: base.ascii_ops !== undefined ? base.ascii_ops : false,
+      max_val: base.max_val || 10000000,
+      max_den: base.max_den || 5040,
+      max_fact: base.max_fact || 10,
+      dp_level: base.dp_level || 4,
+      timeout: base.timeout,
+      max_solutions: 200,
+    };
+
+    try {
+      ensureWorker().postMessage({
+        type: "solveAll",
+        requestId: state.allRequestId,
+        rowId,
+        payload,
+      });
+    } catch (err) {
+      entry.loading = false;
+      entry.error = "无法启动全部解搜索：" + (err && err.message ? err.message : String(err));
+      state.activeAllRowId = null;
+      updateAllDrawer(rowId);
+      updateRowAllButton(rowId);
+    }
+  }
+
   function handleWorkerMessage(event) {
     const msg = event.data;
-    if (!msg || msg.requestId !== state.requestId) return;
+    if (!msg) return;
+
+    // Messages for solveAll
+    if (msg.type === "allBatch" || msg.type === "allDone" || msg.type === "allError") {
+      if (msg.requestId !== state.allRequestId) return;
+      const entry = state.allSolMap.get(msg.rowId);
+      if (!entry) return;
+
+      if (msg.type === "allBatch") {
+        for (const expr of msg.items) {
+          entry.items.push(expr);
+        }
+        entry.totalMs = msg.elapsedMs;
+        updateAllDrawer(msg.rowId);
+        return;
+      }
+
+      if (msg.type === "allDone") {
+        entry.loading = false;
+        entry.done = true;
+        entry.totalMs = msg.totalMs;
+        entry.truncated = Boolean(msg.truncated);
+        entry.timedOut = Boolean(msg.timedOut);
+        if (state.activeAllRowId === msg.rowId) {
+          state.activeAllRowId = null;
+        }
+        updateAllDrawer(msg.rowId);
+        updateRowAllButton(msg.rowId);
+        return;
+      }
+
+      if (msg.type === "allError") {
+        entry.loading = false;
+        entry.error = msg.error;
+        if (state.activeAllRowId === msg.rowId) {
+          state.activeAllRowId = null;
+        }
+        updateAllDrawer(msg.rowId);
+        updateRowAllButton(msg.rowId);
+        return;
+      }
+    }
+
+    // Messages for main solve
+    if (msg.requestId !== state.requestId) return;
 
     if (msg.type === "error") {
       state.running = false;
@@ -311,6 +631,8 @@
       state.totalCount = msg.totalCount;
       state.ops = msg.ops;
       state.results = [];
+      state.rowById.clear();
+      state.allSolMap.clear();
       state.solvedCount = 0;
       state.totalMs = 0;
       emptyStage.hidden = true;
@@ -324,7 +646,10 @@
     if (msg.type === "batch") {
       const wasEmpty = state.results.length === 0;
       for (const item of msg.items) {
+        const idx = state.results.length;
+        item._rowId = rowIdFor(item, idx);
         state.results.push(item);
+        state.rowById.set(item._rowId, item);
       }
       state.solvedCount = msg.solvedCount;
       state.totalCount = msg.totalCount;
@@ -368,9 +693,12 @@
 
   function runSolve() {
     if (state.running) return;
+    if (state.activeAllRowId) {
+      stopAllSearch();
+    }
 
     if (!state.allSingle && state.selectedDigits.size === 0) {
-      showError("请先在上方选择至少一个数字（0–9），或启用「逐个遍历 1–9」。");
+      showError("请先在上方选择至少一个数字（0–9），或启用「逐个 1–9」。");
       return;
     }
 
@@ -405,6 +733,7 @@
       dp_level: parseInt(document.querySelector("#opt-dp-level").value, 10) || 4,
       timeout: parseFloat(document.querySelector("#opt-timeout").value),
     };
+    state.lastPayload = payload;
 
     try {
       ensureWorker().postMessage({
@@ -508,21 +837,45 @@
   });
 
   resultTableWrap.addEventListener("click", async (event) => {
-    const btn = event.target.closest(".copy-btn");
-    if (!btn) return;
-    const text = btn.dataset.copy;
+    const allBtn = event.target.closest(".all-btn[data-all-row]");
+    if (allBtn) {
+      requestAllSolutions(allBtn.dataset.allRow);
+      return;
+    }
+
+    const stopAllBtn = event.target.closest("[data-stop-all]");
+    if (stopAllBtn) {
+      stopAllSearch();
+      return;
+    }
+
+    const closeAllBtn = event.target.closest("[data-close-all]");
+    if (closeAllBtn) {
+      const rowId = closeAllBtn.dataset.closeAll;
+      const entry = state.allSolMap.get(rowId);
+      if (entry) {
+        entry.open = false;
+        updateAllDrawer(rowId);
+        updateRowAllButton(rowId);
+      }
+      return;
+    }
+
+    const copyBtn = event.target.closest(".copy-btn");
+    if (!copyBtn) return;
+    const text = copyBtn.dataset.copy;
     try {
       await copyText(text);
-      btn.textContent = "已复制";
-      btn.classList.add("is-copied");
+      copyBtn.textContent = "已复制";
+      copyBtn.classList.add("is-copied");
       setTimeout(() => {
-        btn.textContent = "复制";
-        btn.classList.remove("is-copied");
+        copyBtn.textContent = "复制";
+        copyBtn.classList.remove("is-copied");
       }, 1200);
     } catch {
-      btn.textContent = "失败";
+      copyBtn.textContent = "失败";
       setTimeout(() => {
-        btn.textContent = "复制";
+        copyBtn.textContent = "复制";
       }, 1200);
     }
   });

@@ -5,8 +5,11 @@ const { performance } = require("node:perf_hooks");
 const {
   SearchTimeout,
   SolverConfig,
+  ExprTree,
   TchislaSolver,
+  AllSolutionsSolver,
   SolverCache,
+  canonicalKey,
   exactIroot,
   parseDigits,
   parseRange,
@@ -311,6 +314,91 @@ test("SolverCache LRU eviction and SearchTimeout", () => {
   assert.throws(() => {
     new TchislaSolver(cfgSlow).solveMin(99999999999n, { maxN: 10, timeout: 0.001 });
   }, SearchTimeout);
+});
+
+test("canonicalKey deduplicates algebraically equivalent expressions", () => {
+  const C = (v, dc) => new ExprTree("C", { value: v, digitCount: dc || String(v).length });
+  const bin = (op, l, r) => new ExprTree(op, { left: l, right: r, digitCount: l.digitCount + r.digitCount });
+
+  // 6 + (6 + 88) == (88 + 6) + 6 == 88 + (6 + 6)
+  const a1 = bin("+", C(6), bin("+", C(6), C(88)));
+  const a2 = bin("+", bin("+", C(88), C(6)), C(6));
+  const a3 = bin("+", C(88), bin("+", C(6), C(6)));
+  assert.equal(canonicalKey(a1), canonicalKey(a2));
+  assert.equal(canonicalKey(a2), canonicalKey(a3));
+
+  // (a - b) + c == (a + c) - b == a - (b - c)
+  const s1 = bin("+", bin("-", C(8), C(6)), C(4));
+  const s2 = bin("-", bin("+", C(8), C(4)), C(6));
+  const s3 = bin("-", C(8), bin("-", C(6), C(4)));
+  assert.equal(canonicalKey(s1), canonicalKey(s2));
+  assert.equal(canonicalKey(s2), canonicalKey(s3));
+
+  // (a * b) / c == a * (b / c) == a / (c / b)
+  const m1 = bin("/", bin("*", C(8), C(6)), C(4));
+  const m2 = bin("*", C(8), bin("/", C(6), C(4)));
+  const m3 = bin("/", C(8), bin("/", C(4), C(6)));
+  assert.equal(canonicalKey(m1), canonicalKey(m2));
+  assert.equal(canonicalKey(m2), canonicalKey(m3));
+
+  // (a / b) / c == a / (b * c)
+  const d1 = bin("/", bin("/", C(8), C(6)), C(4));
+  const d2 = bin("/", C(8), bin("*", C(6), C(4)));
+  assert.equal(canonicalKey(d1), canonicalKey(d2));
+
+  // (6 - 8) * (6 - 8) == (8 - 6) * (8 - 6) and (6 - 8)^8 == (8 - 6)^8
+  const sq1 = bin("*", bin("-", C(6), C(8)), bin("-", C(6), C(8)));
+  const sq2 = bin("*", bin("-", C(8), C(6)), bin("-", C(8), C(6)));
+  assert.equal(canonicalKey(sq1), canonicalKey(sq2));
+  const p1 = bin("^", bin("-", C(6), C(8)), C(8));
+  const p2 = bin("^", bin("-", C(8), C(6)), C(8));
+  assert.equal(canonicalKey(p1), canonicalKey(p2));
+
+  // Structurally distinct formulas stay distinct
+  const fSum = bin("+", C(6), bin("+", C(6), C(88)));
+  const fMul = bin("+", bin("*", C(6), C(6)), bin("*", C(8), C(8)));
+  assert.notEqual(canonicalKey(fSum), canonicalKey(fMul));
+});
+
+test("AllSolutionsSolver finds deduplicated optimal solutions at k", () => {
+  // {6, 8} -> 100 at k=4
+  const cfg68 = new SolverConfig({ digits: [6, 8], dedupAcrossLevels: true });
+  const all68 = new AllSolutionsSolver(cfg68);
+  const r100 = all68.solveAllExact(100, 4, { maxSolutions: 100, timeout: 5 });
+  assert.equal(r100.truncated, false);
+  assert.equal(r100.timedOut, false);
+  assert.ok(r100.solutions.length >= 8, `Expected >= 8 solutions for {6,8}->100 k=4, got ${r100.solutions.length}`);
+  const canons100 = new Set();
+  for (const s of r100.solutions) {
+    checkSolution(s.expr, [6, 8], 4, 100, cfg68);
+    assert.ok(!canons100.has(s.canon), `Duplicate canonical key: ${s.formatted}`);
+    canons100.add(s.canon);
+  }
+  const formatted100 = r100.solutions.map((s) => s.formatted);
+  assert.ok(formatted100.includes("6 + 6 + 88"));
+  assert.ok(formatted100.includes("6 + 8 + 86"));
+  assert.ok(formatted100.includes("6 * 6 + 8 * 8"));
+
+  // Truncation check (maxSolutions=3)
+  const rCap = all68.solveAllExact(100, 4, { maxSolutions: 3, timeout: 5 });
+  assert.equal(rCap.solutions.length, 3);
+  assert.equal(rCap.truncated, true);
+
+  // {6, 8} -> 2025 at k=5
+  const r2025 = all68.solveAllExact(2025, 5, { maxSolutions: 100, timeout: 5 });
+  assert.equal(r2025.timedOut, false);
+  assert.ok(r2025.solutions.length >= 10);
+  for (const s of r2025.solutions) {
+    checkSolution(s.expr, [6, 8], 5, 2025, cfg68);
+  }
+
+  // {4} -> 33 at k=4 (exact mode)
+  const cfg4 = new SolverConfig({ digits: [4], dedupAcrossLevels: false });
+  const r33 = new AllSolutionsSolver(cfg4).solveAllExact(33, 4, { maxSolutions: 50, timeout: 5 });
+  assert.ok(r33.solutions.length >= 2);
+  for (const s of r33.solutions) {
+    checkSolution(s.expr, [4], 4, 33, cfg4);
+  }
 });
 
 function runTests() {

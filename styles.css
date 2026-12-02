@@ -865,7 +865,16 @@ input:focus-visible {
   white-space: nowrap;
 }
 
-.copy-btn {
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.all-btn,
+.copy-btn,
+.drawer-btn {
   height: 26px;
   padding: 0 9px;
   border: 1px solid var(--line);
@@ -873,22 +882,123 @@ input:focus-visible {
   background: var(--white);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   transition:
     border-color 120ms ease,
     color 120ms ease,
     background-color 120ms ease;
 }
 
-.copy-btn:hover {
+.all-btn:hover,
+.copy-btn:hover,
+.drawer-btn:hover {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
+}
+
+.all-btn.is-open {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drawer-btn.is-stop {
+  border-color: var(--err);
+  color: var(--err);
+  background: var(--err-soft);
 }
 
 .copy-btn.is-copied {
   border-color: var(--ok);
   color: var(--ok);
   background: var(--ok-soft);
+}
+
+/* Inline all-solutions drawer */
+.res-table tr.all-sols-row:hover {
+  background: transparent;
+}
+
+.res-table tr.all-sols-row > td {
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.all-drawer {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+}
+
+.all-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.all-drawer-status {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.all-drawer-status.is-ok {
+  color: var(--ok);
+}
+
+.all-drawer-status.is-warn {
+  color: var(--warn);
+}
+
+.all-drawer-status.is-err {
+  color: var(--err);
+}
+
+.sol-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sol-item {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--white);
+}
+
+.sol-item:last-child {
+  border-bottom: 0;
+}
+
+.sol-item:hover {
+  background: var(--surface);
+}
+
+.sol-idx {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: right;
+}
+
+.sol-expr {
+  font-size: 14px;
+}
+
+.all-empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  background: var(--white);
 }
 
 .empty-filter {
@@ -1042,13 +1152,20 @@ input:focus-visible {
 
   .res-table tr {
     display: grid;
-    grid-template-columns: auto auto auto 1fr auto;
+    grid-template-columns: auto auto auto minmax(0, 1fr);
     grid-template-areas:
-      "digits target k time copy"
-      "expr expr expr expr expr";
+      "digits target k time"
+      "expr expr expr expr"
+      "copy copy copy copy";
     align-items: center;
     gap: 6px 8px;
     padding: 11px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .res-table tr.all-sols-row {
+    display: block;
+    padding: 0 0 12px;
     border-bottom: 1px solid var(--line);
   }
 
@@ -1090,6 +1207,18 @@ input:focus-visible {
 
   .expr-cell {
     font-size: 14px;
+  }
+
+  .sol-item {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    gap: 6px 8px;
+    padding: 7px 10px;
+  }
+
+  .all-btn,
+  .copy-btn,
+  .drawer-btn {
+    padding: 0 8px;
   }
 }
 
